@@ -1,7 +1,3 @@
-//
-// Subsistema de memória virtual (thread única — Trabalho 2).
-//
-
 #include "virtmem_types.h"
 #include "virtmem.h"
 
@@ -10,15 +6,11 @@
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
 
 #include "queue.h"
 
-/* No ponto de partida só o FIFO está disponível.
- * TODO (alunos): acrescentar "RANDOM", "LRU", "NRU" e "CLOCK" a esta lista (pela
- * mesma ordem do enum eviction_algo_en em virtmem.h), ao switch de evict() e
- * implementar as funções random_eviction() / lru_eviction() / nru_eviction() /
- * clock_eviction(). */
-const char* eviction_algo_str[] = { "FIFO", NULL };
+const char* eviction_algo_str[] = { "FIFO", "RANDOM", "LRU", "NRU", "CLOCK", NULL };
 
 static eviction_algo_en eviction_algo = FIFO;
 
@@ -26,6 +18,9 @@ static int npageacc = 0;
 static int npagefaults = 0;
 static int nswapin = 0;
 static int nswapout = 0;
+
+// Read-Write Lock para sincronizar o acesso concorrente à memória virtual e estatísticas
+static pthread_rwlock_t vm_rwlock = PTHREAD_RWLOCK_INITIALIZER;
 
 int set_eviction_algo(const char *ev_str) {
     for (int i = 0; eviction_algo_str[i] != NULL; i++) {
@@ -110,7 +105,7 @@ int is_valid(pte_t *page) {
 }
 
 pte_t *find_page(page_table_t *pt, int32_t vpn) {
-    if (pt == NULL || vpn < 0 || (uint32_t)vpn > pt->nvalid) {
+    if (pt == NULL || vpn < 0 || (uint32_t)vpn >= pt->nvalid) {
         return NULL;
     }
     return &pt->ptes[vpn];
@@ -144,7 +139,6 @@ int push_free_frame(free_stack_t *stack, int pfn) {
     return 1;
 }
 
-// FIFO na prática: devolve o elemento mais antigo (fundo) e faz shift.
 int pop_free_frame(free_stack_t *stack) {
     if (stack == NULL || stack->top < 0) return INVALID_PFN;
     int pfn = stack->ids[0];
@@ -161,7 +155,6 @@ int swap_out(swap_hash_t *swap, frame_desc_t *fd) {
     pte_t *pte = fd->pte;
     uint64_t page_key = (((uint64_t)fd->pid) << 32) | ((uint64_t)fd->vpn);
 
-    // B4: se a página já lá está (foi swap-in sem apagar), atualiza no lugar.
     swapped_page_t *existing = NULL;
     HASH_FIND(hh, swap->pages, &page_key, sizeof(uint64_t), existing);
     if (existing) {
@@ -187,12 +180,14 @@ int swap_out(swap_hash_t *swap, frame_desc_t *fd) {
 
 void destroy_swap(swap_hash_t *swap) {
     if (swap == NULL) return;
+    pthread_rwlock_wrlock(&vm_rwlock);
     swapped_page_t *swapped_page, *tmp;
     HASH_ITER(hh, swap->pages, swapped_page, tmp) {
         HASH_DEL(swap->pages, swapped_page);
         free(swapped_page);
     }
     swap->num_swapped = 0;
+    pthread_rwlock_unlock(&vm_rwlock);
 }
 
 int swap_in(swap_hash_t *swap, frame_desc_t *fd) {
@@ -204,8 +199,6 @@ int swap_in(swap_hash_t *swap, frame_desc_t *fd) {
         printf("vpn %d of process %d not found in swap\n", fd->vpn, fd->pid);
         return -1;
     }
-    // A cópia em swap mantém-se: a página volta limpa e, se não for escrita,
-    // não precisa de ser escrita outra vez na próxima evicção.
     pte->dirty = 0;
     pte->last_accessed = swapped_page->last_accessed;
     nswapin++;
@@ -216,27 +209,31 @@ int swap_in(swap_hash_t *swap, frame_desc_t *fd) {
 /* Pedido e evicção de páginas                                       */
 /* ------------------------------------------------------------------ */
 
-pte_t *page_request(pcb_t *pcb, frame_table_t *frame_table, swap_hash_t *swap, int vpn) {
+pte_t *page_request(pcb_t *pcb, frame_table_t *frame_table, swap_hash_t *swap, int vpn, int is_write, int core_id) {
     uint32_t current_time_ms = now_ms();
     npageacc++;
 
     pte_t *pte = find_page(&pcb->page_table, vpn);
     if (pte == NULL) {
-        printf("ERROR: invalid vpn %d for process %d\n", vpn, pcb->pid);
+        printf("[CORE %d][VM %s] ERROR: invalid VPN %d for PID=%d\n",
+               core_id, get_eviction_algo_str(), vpn, pcb->pid);
         return NULL;
     }
 
-    if (is_active(pte)) {                       // page hit
+    if (is_active(pte)) { // Page Hit
         update_eviction_array(&frame_table->eviction_order, pte->pfn, current_time_ms);
+        printf("[CORE %d][VM %s] HIT: PID=%d accessed VPN=%d (%s) -> already in PFN=%d\n",
+               core_id, get_eviction_algo_str(), pcb->pid, vpn, is_write ? "WRITE" : "READ", pte->pfn);
         return pte;
     }
 
     npagefaults++;
 
-    if (is_valid(pte)) {                        // está em swap
+    if (is_valid(pte)) { // Page Fault - Está em Swap
         int32_t next_pfn = pop_free_frame(&frame_table->free_stack);
-        if (next_pfn == INVALID_PFN) {     // B2
-            printf("ERROR: no free pframe to swap in vpn %d of process %d\n", vpn, pcb->pid);
+        if (next_pfn == INVALID_PFN) {
+            printf("[CORE %d][VM %s] ERROR: no free pframe to swap in VPN=%d of PID=%d\n",
+                   core_id, get_eviction_algo_str(), vpn, pcb->pid);
             return NULL;
         }
         frame_desc_t *fd = &frame_table->frames[next_pfn];
@@ -244,17 +241,21 @@ pte_t *page_request(pcb_t *pcb, frame_table_t *frame_table, swap_hash_t *swap, i
         fd->pid = pcb->pid;
         fd->vpn = vpn;
         if (swap_in(swap, fd) < 0) {
-            printf("WARNING: swap-in failed for vpn %d of process %d\n", vpn, pcb->pid);
+            printf("[CORE %d][VM %s] WARNING: swap-in failed for VPN=%d of PID=%d\n",
+                   core_id, get_eviction_algo_str(), vpn, pcb->pid);
         }
         pte->pfn = next_pfn;
         update_eviction_array(&frame_table->eviction_order, next_pfn, current_time_ms);
+        printf("[CORE %d][VM %s] FAULT (SWAP-IN): PID=%d VPN=%d (%s) loaded into PFN=%d\n",
+               core_id, get_eviction_algo_str(), pcb->pid, vpn, is_write ? "WRITE" : "READ", next_pfn);
         return pte;
     }
 
-    // Página nunca alocada → alocar frame livre
+    // Page Fault - Página nunca alocada -> alocar frame livre
     int32_t next_pfn = pop_free_frame(&frame_table->free_stack);
-    if (next_pfn == INVALID_PFN) {          // B2
-        printf("ERROR: no free pframe to allocate vpn %d of process %d\n", vpn, pcb->pid);
+    if (next_pfn == INVALID_PFN) {
+        printf("[CORE %d][VM %s] ERROR: no free pframe to allocate VPN=%d of PID=%d\n",
+               core_id, get_eviction_algo_str(), vpn, pcb->pid);
         return NULL;
     }
     frame_desc_t *fd = &frame_table->frames[next_pfn];
@@ -262,33 +263,80 @@ pte_t *page_request(pcb_t *pcb, frame_table_t *frame_table, swap_hash_t *swap, i
     fd->pte = pte;
     fd->pid = pcb->pid;
     fd->vpn = vpn;
-    fd->pte->dirty = 1;                          // páginas novas nascem "dirty"
+    fd->pte->dirty = 1; // páginas novas nascem "dirty"
     update_eviction_array(&frame_table->eviction_order, next_pfn, current_time_ms);
+    printf("[CORE %d][VM %s] FAULT (ALLOC): PID=%d VPN=%d (%s) allocated to PFN=%d (free_frames=%d)\n",
+           core_id, get_eviction_algo_str(), pcb->pid, vpn, is_write ? "WRITE" : "READ",
+           next_pfn, frame_table->free_stack.top + 1);
     return pte;
 }
 
-int page_eviction(frame_table_t *frame_table, swap_hash_t *swap, int32_t min_pages_threshold) {
+int page_eviction(frame_table_t *frame_table, swap_hash_t *swap, int32_t min_pages_threshold, int core_id) {
     while (frame_table->free_stack.top + 1 < min_pages_threshold) {
         int evict_pfn = evict(&frame_table->eviction_order);
         if (evict_pfn == INVALID_PFN) {
-            printf("No pframe to evict!\n");
+            printf("[CORE %d][VM %s] No pframe to evict!\n", core_id, get_eviction_algo_str());
             return -1;
         }
         frame_desc_t *fd = &frame_table->frames[evict_pfn];
         pte_t *pte = fd->pte;
         if (!pte) {
-            printf("pfn %d has no valid vpn to evict!\n", evict_pfn);
+            printf("[CORE %d][VM %s] pfn %d has no valid vpn to evict!\n",
+                   core_id, get_eviction_algo_str(), evict_pfn);
             continue;
         }
+
+        int was_dirty = pte->dirty;
+        int32_t victim_pid = fd->pid;
+        uint32_t victim_vpn = fd->vpn;
+
         pte->present = 0;
-        if (pte->dirty) {
+        if (was_dirty) {
             if (swap_out(swap, fd) < 0) {
-                printf("Failed to swap out vpn %d of process %d\n", fd->vpn, fd->pid);
+                printf("[CORE %d][VM %s] Failed to swap out VPN=%u of PID=%d\n",
+                       core_id, get_eviction_algo_str(), victim_vpn, victim_pid);
             }
         }
+
+        printf("[CORE %d][VM %s] EVICT: Victim PFN=%d (PID=%d, VPN=%u, dirty=%d) -> %s\n",
+               core_id, get_eviction_algo_str(), evict_pfn, victim_pid, victim_vpn,
+               was_dirty, was_dirty ? "SWAP-OUT to disk" : "DISCARDED (clean)");
+
+        fd->pte = NULL;
+        fd->pid = -1;
+        fd->vpn = 0;
+
         push_free_frame(&frame_table->free_stack, evict_pfn);
     }
     return 0;
+}
+
+void handle_pages_mt(int core_id, pcb_t *task, frame_table_t *frame_table, swap_hash_t *swap, int threshold) {
+    if (!task || task->requested_pages.count == 0) return;
+
+    pthread_rwlock_wrlock(&vm_rwlock);
+    for (uint32_t i = 0; i < task->requested_pages.count; i++) {
+        int vpn = task->requested_pages.ids[i];
+        int is_write = 0;
+        if (vpn < 0) {
+            is_write = 1;
+            vpn = -vpn;
+        }
+
+        // Só evicta se a página não estiver ativa e as frames livres estiverem abaixo do threshold
+        pte_t *check = find_page(&task->page_table, vpn);
+        if (!is_active(check)) {
+            page_eviction(frame_table, swap, threshold, core_id);
+        }
+
+        pte_t *pte = page_request(task, frame_table, swap, vpn, is_write, core_id);
+        if (!pte) continue;
+        pte->present = 1;
+        pte->referenced = 1;
+        pte->last_accessed = now_ms();
+        if (is_write) pte->dirty = 1;
+    }
+    pthread_rwlock_unlock(&vm_rwlock);
 }
 
 /* ------------------------------------------------------------------ */
@@ -301,7 +349,7 @@ int free_frames_from_memory(frame_table_t *frame_table, int32_t pid) {
         frame_desc_t *fd = &frame_table->frames[i];
         if (fd->pid == pid) {
             push_free_frame(&frame_table->free_stack, i);
-            remove_from_eviction_array(&frame_table->eviction_order, i);   // B3
+            remove_from_eviction_array(&frame_table->eviction_order, i);
             if (fd->pte) fd->pte->pfn = INVALID_PFN;
             fd->pte = NULL;
             fd->pid = -1;
@@ -326,22 +374,33 @@ int swap_del(swap_hash_t *swap, int32_t pid, int32_t vpn) {
 int free_frames_from_swap(swap_hash_t *swap, int32_t pid, int32_t pages) {
     int count = 0;
     for (int i = 0; i < pages; i++) {
-        count += swap_del(swap, pid, i + 1);
+        count += swap_del(swap, pid, i);
     }
     return count;
 }
 
 void free_pages(frame_table_t *frame_table, swap_hash_t *swap, pcb_t *pcb) {
+    pthread_rwlock_wrlock(&vm_rwlock);
     int mem = free_frames_from_memory(frame_table, pcb->pid);
-    int sw  = free_frames_from_swap(swap, pcb->pid, pcb->page_table.nvalid);
+    int sw  = free_frames_from_swap(swap, pcb->pid, (int32_t)pcb->page_table.nvalid);
     for (uint32_t i = 0; i < pcb->page_table.nvalid; i++) {
         pcb->page_table.ptes[i].pfn = INVALID_PFN;
         pcb->page_table.ptes[i].present = 0;
     }
-    printf("Process %d terminated: freed %d pframes from RAM, %d vpages from swap\n", pcb->pid, mem, sw);
-    printf("%s stats: accesses=%d faults=%d swap-in=%d swap-out=%d fault-rate=%.3f\n",
+    printf("[VM %s] Process %d terminated: freed %d pframes from RAM, %d vpages from swap\n",
+           get_eviction_algo_str(), pcb->pid, mem, sw);
+    printf("[VM %s] Stats: accesses=%d faults=%d swap-in=%d swap-out=%d fault-rate=%.3f\n",
            get_eviction_algo_str(), npageacc, npagefaults, nswapin, nswapout,
            npageacc ? (float)npagefaults / (float)npageacc : 0.0f);
+    pthread_rwlock_unlock(&vm_rwlock);
+}
+
+void print_vm_stats_summary(void) {
+    pthread_rwlock_rdlock(&vm_rwlock);
+    printf("[VM %s] Final Summary -> accesses=%d faults=%d swap-in=%d swap-out=%d fault-rate=%.3f\n",
+           get_eviction_algo_str(), npageacc, npagefaults, nswapin, nswapout,
+           npageacc ? (float)npagefaults / (float)npageacc : 0.0f);
+    pthread_rwlock_unlock(&vm_rwlock);
 }
 
 /* ------------------------------------------------------------------ */
@@ -358,13 +417,10 @@ int init_eviction_arr(array_t *array, int num_pframes) {
     array->top = -1;
     array->max_size = num_pframes;
     array->last_index = 0;
-    srand((unsigned)time(NULL));   // usado pelo RANDOM
+    srand((unsigned)time(NULL));
     return 0;
 }
 
-/**
- * FIFO: devolve a frame que está há mais tempo carregada (a da frente) e faz shift.
- */
 int32_t fifo_eviction(array_t *fifo) {
     if (fifo == NULL || fifo->top < 0) return INVALID_PFN;
     int32_t pfn = fifo->ids[0].pfn;
@@ -372,27 +428,13 @@ int32_t fifo_eviction(array_t *fifo) {
         fifo->ids[i - 1] = fifo->ids[i];
     }
     fifo->top--;
+    if (fifo->last_index > fifo->top) fifo->last_index = 0;
     return pfn;
 }
 
-/**
- * Regista um acesso a `pfn` na estrutura de ordem de evicção.
- * Se a frame ainda não estiver registada, é acrescentada no fim (ordem FIFO).
- */
 int update_eviction_array(array_t *eviction_arr, int pfn, uint32_t current_time_ms) {
-    if (eviction_arr == NULL || pfn < 0 || eviction_arr->top >= (eviction_arr->max_size - 1)) {
-        // já registada? só atualizar timestamps / use bit
-        if (eviction_arr) {
-            for (int i = 0; i <= eviction_arr->top; i++) {
-                if (eviction_arr->ids[i].pfn == (uint32_t)pfn) {
-                    eviction_arr->ids[i].last_accessed = current_time_ms;
-                    eviction_arr->ids[i].use_bit = 1;
-                    return 1;
-                }
-            }
-        }
-        return 0;
-    }
+    if (eviction_arr == NULL || pfn < 0) return 0;
+
     for (int i = 0; i <= eviction_arr->top; i++) {
         if (eviction_arr->ids[i].pfn == (uint32_t)pfn) {
             eviction_arr->ids[i].last_accessed = current_time_ms;
@@ -400,17 +442,18 @@ int update_eviction_array(array_t *eviction_arr, int pfn, uint32_t current_time_
             return 1;
         }
     }
+
+    if (eviction_arr->top >= (eviction_arr->max_size - 1)) {
+        return 0;
+    }
+
     eviction_arr->top++;
-    eviction_arr->ids[eviction_arr->top].pfn     = pfn;
+    eviction_arr->ids[eviction_arr->top].pfn           = pfn;
     eviction_arr->ids[eviction_arr->top].last_accessed = current_time_ms;
     eviction_arr->ids[eviction_arr->top].use_bit       = 1;
     return 1;
 }
 
-/**
- * B3: retira `pfn` da estrutura de ordem de evicção (quando a frame é
- * libertada porque o processo terminou).
- */
 void remove_from_eviction_array(array_t *eviction_arr, int pfn) {
     if (eviction_arr == NULL) return;
     for (int i = 0; i <= eviction_arr->top; i++) {
@@ -427,10 +470,123 @@ void remove_from_eviction_array(array_t *eviction_arr, int pfn) {
     }
 }
 
+int32_t random_eviction(array_t *arr) {
+    if (arr == NULL || arr->top < 0) return INVALID_PFN;
+
+    int index = rand() % (arr->top + 1);
+    int32_t pfn = arr->ids[index].pfn;
+
+    for (int i = index + 1; i <= arr->top; ++i) {
+        arr->ids[i - 1] = arr->ids[i];
+    }
+    arr->top--;
+
+    if (arr->last_index > arr->top) {
+        arr->last_index = 0;
+    }
+    return pfn;
+}
+
+int32_t lru_eviction(array_t *arr) {
+    if (arr == NULL || arr->top < 0) return INVALID_PFN;
+
+    int lru_index = 0;
+    uint32_t min_time = arr->ids[0].last_accessed;
+
+    for (int i = 1; i <= arr->top; i++) {
+        if (arr->ids[i].last_accessed < min_time) {
+            min_time = arr->ids[i].last_accessed;
+            lru_index = i;
+        }
+    }
+
+    int32_t pfn = arr->ids[lru_index].pfn;
+
+    for (int i = lru_index + 1; i <= arr->top; ++i) {
+        arr->ids[i - 1] = arr->ids[i];
+    }
+    arr->top--;
+
+    if (arr->last_index > arr->top) {
+        arr->last_index = 0;
+    }
+    return pfn;
+}
+
+int32_t nru_eviction(array_t *arr) {
+    if (arr == NULL || arr->top < 0) return INVALID_PFN;
+
+    int nru_index = -1;
+
+    for (int i = 0; i <= arr->top; i++) {
+        if (arr->ids[i].use_bit == 0) {
+            nru_index = i;
+            break;
+        }
+    }
+
+    if (nru_index == -1) {
+        for (int i = 0; i <= arr->top; i++) {
+            arr->ids[i].use_bit = 0;
+        }
+        nru_index = 0;
+    }
+
+    int32_t pfn = arr->ids[nru_index].pfn;
+
+    for (int i = nru_index + 1; i <= arr->top; ++i) {
+        arr->ids[i - 1] = arr->ids[i];
+    }
+    arr->top--;
+
+    if (arr->last_index > arr->top) {
+        arr->last_index = 0;
+    }
+    return pfn;
+}
+
+int32_t clock_eviction(array_t *arr) {
+    if (arr == NULL || arr->top < 0) return INVALID_PFN;
+
+    if (arr->last_index > arr->top || arr->last_index < 0) {
+        arr->last_index = 0;
+    }
+
+    int clock_index = -1;
+
+    while (clock_index == -1) {
+        if (arr->ids[arr->last_index].use_bit == 1) {
+            arr->ids[arr->last_index].use_bit = 0;
+            arr->last_index = (arr->last_index + 1) % (arr->top + 1);
+        } else {
+            clock_index = arr->last_index;
+        }
+    }
+
+    int32_t pfn = arr->ids[clock_index].pfn;
+
+    for (int i = clock_index + 1; i <= arr->top; ++i) {
+        arr->ids[i - 1] = arr->ids[i];
+    }
+    arr->top--;
+
+    if (arr->top < 0) {
+        arr->last_index = 0;
+    } else if (arr->last_index > arr->top) {
+        arr->last_index = 0;
+    } else {
+        arr->last_index = clock_index;
+    }
+    return pfn;
+}
+
 int evict(array_t *eviction_arr) {
     switch (eviction_algo) {
-        case FIFO:
-            return fifo_eviction(eviction_arr);
+        case FIFO:   return fifo_eviction(eviction_arr);
+        case RANDOM: return random_eviction(eviction_arr);
+        case LRU:    return lru_eviction(eviction_arr);
+        case NRU:    return nru_eviction(eviction_arr);
+        case CLOCK:  return clock_eviction(eviction_arr);
         default:
             printf("Eviction algorithm '%s' not implemented yet\n", get_eviction_algo_str());
             return INVALID_PFN;

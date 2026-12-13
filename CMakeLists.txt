@@ -5,22 +5,12 @@ set(CMAKE_C_STANDARD 11)
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 
+find_package(Threads REQUIRED)
+
 add_executable(ossim ossim.c queue.c scheduler.c virtmem.c)
+target_link_libraries(ossim PRIVATE Threads::Threads)
 
 add_executable(application application.c burst_queue.c)
-
-# ---------------------------------------------------------------------------
-# Alvo "archive": cria build/entrega.zip com todos os ficheiros necessarios
-# para compilar e correr o projeto (fontes, cabecalhos, CMakeLists, scripts
-# e ficheiros de cenario). E este zip que os alunos devem entregar.
-#
-#   cmake -S . -B build
-#   cmake --build build --target archive     # -> build/entrega.zip
-#
-# O nome e a pasta do zip sao configuraveis:
-#
-#   cmake -S . -B build -DOSSIM_ARCHIVE_NAME=outro.zip -DOSSIM_ARCHIVE_DIR=/tmp
-# ---------------------------------------------------------------------------
 
 set(OSSIM_ARCHIVE_NAME "entrega.zip" CACHE STRING "Nome do ficheiro criado pelo alvo archive")
 set(OSSIM_ARCHIVE_DIR "${CMAKE_BINARY_DIR}" CACHE PATH "Pasta onde o alvo archive cria o zip")
@@ -33,6 +23,7 @@ file(GLOB OSSIM_ARCHIVE_ROOT CONFIGURE_DEPENDS RELATIVE "${CMAKE_SOURCE_DIR}"
         "${CMAKE_SOURCE_DIR}/*.md")
 
 file(GLOB_RECURSE OSSIM_ARCHIVE_SCENARIOS CONFIGURE_DEPENDS RELATIVE "${CMAKE_SOURCE_DIR}"
+        "${CMAKE_SOURCE_DIR}/cenarios/*"
         "${CMAKE_SOURCE_DIR}/scenarios/*")
 
 add_custom_target(archive

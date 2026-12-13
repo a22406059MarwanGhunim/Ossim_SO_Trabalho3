@@ -28,6 +28,34 @@ uint32_t now_ms(void) {
          + (uint64_t)ts.tv_nsec / 1000000) - start_time_ms;
 }
 
+void init_queue(queue_t *q) {
+    if (!q) return;
+    q->head = NULL;
+    q->tail = NULL;
+    q->size = 0;
+    pthread_mutex_init(&q->mutex, NULL);
+    pthread_cond_init(&q->cond, NULL);
+}
+
+void destroy_queue(queue_t *q) {
+    if (!q) return;
+    pthread_mutex_lock(&q->mutex);
+    while (q->head != NULL) {
+        queue_elem_t *tmp = q->head;
+        q->head = q->head->next;
+        if (tmp->pcb) {
+            free(tmp->pcb->page_table.ptes);
+            free(tmp->pcb);
+        }
+        free(tmp);
+    }
+    q->tail = NULL;
+    q->size = 0;
+    pthread_mutex_unlock(&q->mutex);
+    pthread_mutex_destroy(&q->mutex);
+    pthread_cond_destroy(&q->cond);
+}
+
 pcb_t *new_pcb(pid_t pid, uint32_t sockfd, uint32_t time_ms) {
     pcb_t *new_task = malloc(sizeof(pcb_t));
     if (!new_task) return NULL;
@@ -39,6 +67,7 @@ pcb_t *new_pcb(pid_t pid, uint32_t sockfd, uint32_t time_ms) {
     new_task->time_ms = time_ms;
     new_task->ellapsed_time_ms = 0;
     new_task->last_update_time_ms = 0;
+    new_task->priority = 0;
 
     new_task->requested_pages.count = 0;
     for (int i = 0; i < MAX_PAGES; i++) new_task->requested_pages.ids[i] = 0;
@@ -49,7 +78,7 @@ pcb_t *new_pcb(pid_t pid, uint32_t sockfd, uint32_t time_ms) {
     return new_task;
 }
 
-int enqueue_pcb(queue_t* q, pcb_t* task) {
+int enqueue_pcb_unlocked(queue_t* q, pcb_t* task) {
     queue_elem_t* elem = malloc(sizeof(queue_elem_t));
     if (!elem) return 0;
 
@@ -66,7 +95,7 @@ int enqueue_pcb(queue_t* q, pcb_t* task) {
     return 1;
 }
 
-pcb_t* dequeue_pcb(queue_t* q) {
+pcb_t* dequeue_pcb_unlocked(queue_t* q) {
     if (!q || !q->head) return NULL;
 
     queue_elem_t* node = q->head;
@@ -78,6 +107,25 @@ pcb_t* dequeue_pcb(queue_t* q) {
 
     free(node);
     q->size--;
+    return task;
+}
+
+int enqueue_pcb(queue_t* q, pcb_t* task) {
+    if (!q) return 0;
+    pthread_mutex_lock(&q->mutex);
+    int res = enqueue_pcb_unlocked(q, task);
+    if (res) {
+        pthread_cond_signal(&q->cond);
+    }
+    pthread_mutex_unlock(&q->mutex);
+    return res;
+}
+
+pcb_t* dequeue_pcb(queue_t* q) {
+    if (!q) return NULL;
+    pthread_mutex_lock(&q->mutex);
+    pcb_t *task = dequeue_pcb_unlocked(q);
+    pthread_mutex_unlock(&q->mutex);
     return task;
 }
 
@@ -100,18 +148,9 @@ queue_elem_t *remove_queue_elem(queue_t* q, queue_elem_t* elem) {
         prev = it;
         it = it->next;
     }
-    printf("Queue element not found in queue\n");
     return NULL;
 }
 
-/**
- * @brief Set up the server socket for the scheduler.
- *
- * Creates a UNIX domain socket, binds it to SOCKET_PATH, sets it to listen and
- * to non-blocking mode.
- *
- * @return the server file descriptor on success, or -1 on failure
- */
 int setup_server_socket(const char *socket_path) {
     int server_fd;
     struct sockaddr_un addr;
@@ -148,10 +187,6 @@ int setup_server_socket(const char *socket_path) {
     return server_fd;
 }
 
-/**
- * When using read() we can get partial reads, so loop until the full message arrives.
- * @return bytes read, 0 if no data available (non-blocking), -1 on error / peer closed
- */
 ssize_t receive_msg(int sockfd, void *msg, ssize_t msg_len) {
     ssize_t want = msg_len;
     ssize_t off = 0;
@@ -173,17 +208,11 @@ ssize_t receive_msg(int sockfd, void *msg, ssize_t msg_len) {
     return off;
 }
 
-/**
- * @brief Accept new client connections and service the COMMAND queue.
- *
- * New connections become PCBs in the COMMAND queue. PCBs already in COMMAND are
- * polled for a RUN or BLOCK message and moved to READY / BLOCKED accordingly.
- */
 void check_new_commands(queue_t *command_queue, queue_t *blocked_queue, queue_t *ready_queue,
                         int server_fd, uint32_t current_time_ms,
                         frame_table_t *frame_table, swap_hash_t *swap)
 {
-    // Accept new client connections
+    // 1. Aceitar novas ligações de clientes
     int client_fd;
     do {
         client_fd = accept(server_fd, NULL, NULL);
@@ -210,13 +239,17 @@ void check_new_commands(queue_t *command_queue, queue_t *blocked_queue, queue_t 
             fcntl(client_fd, F_SETFD, fdflags | FD_CLOEXEC);
         }
 
-        DBG("[Scheduler] New client connected: fd=%d", client_fd);
+        uint32_t assigned_id = __sync_add_and_fetch(&PID, 1);
+        printf("[CMD_WORKER] New client connected (fd=%d, temp_id=%u)\n", client_fd, assigned_id);
 
-        pcb_t *pcb = new_pcb(++PID, client_fd, 0);
-        enqueue_pcb(command_queue, pcb);
+        pcb_t *pcb = new_pcb((int32_t)assigned_id, client_fd, 0);
+        if (pcb) {
+            enqueue_pcb(command_queue, pcb);
+        }
     } while (client_fd > 0);
 
-    // Walk the COMMAND queue looking for messages
+    // 2. Verificar mensagens dos clientes na command_queue (sem manter locks aninhados)
+    pthread_mutex_lock(&command_queue->mutex);
     queue_elem_t *elem = command_queue->head;
     while (elem != NULL) {
         pcb_t *current_pcb = elem->pcb;
@@ -228,96 +261,124 @@ void check_new_commands(queue_t *command_queue, queue_t *blocked_queue, queue_t 
             continue;
         }
 
+        queue_elem_t *next = elem->next;
+        remove_queue_elem(command_queue, elem);
+        free(elem);
+        elem = next;
+
         if (n < 0) {
-            DBG("Connection closed by client (fd=%d)", current_pcb->sockfd);
+            pthread_mutex_unlock(&command_queue->mutex);
+            printf("[CMD_WORKER] Client disconnected (PID=%d, fd=%d)\n", current_pcb->pid, current_pcb->sockfd);
             free_pages(frame_table, swap, current_pcb);
             free(current_pcb->page_table.ptes);
-            queue_elem_t *next = elem->next;
-            remove_queue_elem(command_queue, elem);
             close(current_pcb->sockfd);
             free(current_pcb);
-            free(elem);
-            elem = next;
+            pthread_mutex_lock(&command_queue->mutex);
+            // Recomeçar do início pois a lista pode ter sido alterada durante o unlock
+            elem = command_queue->head;
             continue;
         }
+
+        // Libertamos o mutex da command_queue antes de interagir com outras filas
+        pthread_mutex_unlock(&command_queue->mutex);
 
         if (msg.request == PROCESS_REQUEST_RUN) {
             current_pcb->pid = msg.pid;
             current_pcb->time_ms = msg.time_ms;
             current_pcb->ellapsed_time_ms = 0;
             current_pcb->status = TASK_RUNNING;
+            current_pcb->priority = 0; // Novo burst começa na fila prioritária Q0 (MLFQ)
             current_pcb->requested_pages = msg.pages;
+
+            printf("[CMD_WORKER] Received RUN from PID=%d (time=%u ms, pages=%u: [",
+                   current_pcb->pid, current_pcb->time_ms, current_pcb->requested_pages.count);
+            for (uint32_t i = 0; i < current_pcb->requested_pages.count; i++) {
+                printf("%d%s", current_pcb->requested_pages.ids[i],
+                       (i + 1 < current_pcb->requested_pages.count) ? ", " : "");
+            }
+            printf("]) -> enqueuing in ready_queue\n");
 
             enqueue_pcb(ready_queue, current_pcb);
 
         } else if (msg.request == PROCESS_REQUEST_BLOCK) {
             current_pcb->pid = msg.pid;
             current_pcb->time_ms = msg.time_ms;
+            current_pcb->last_update_time_ms = current_time_ms;
             current_pcb->status = TASK_BLOCKED;
+
+            printf("[CMD_WORKER] Received BLOCK from PID=%d (block_time=%u ms) -> enqueuing in blocked_queue\n",
+                   current_pcb->pid, current_pcb->time_ms);
 
             enqueue_pcb(blocked_queue, current_pcb);
 
         } else {
-            printf("Unexpected message received from client\n");
-            elem = elem->next;
+            printf("[CMD_WORKER] Unexpected message (%d) from PID=%d\n", msg.request, current_pcb->pid);
+            enqueue_pcb(command_queue, current_pcb);
+            pthread_mutex_lock(&command_queue->mutex);
+            elem = command_queue->head;
             continue;
         }
 
-        queue_elem_t *next = elem->next;
-        remove_queue_elem(command_queue, elem);
-        free(elem);
-        elem = next;
-
-        // Send ACK back to the client
+        // Enviar ACK de volta ao cliente
         msg_t ack_msg = {
             .pid = current_pcb->pid,
             .request = PROCESS_REQUEST_ACK,
             .time_ms = current_time_ms
         };
         if (write(current_pcb->sockfd, &ack_msg, sizeof(msg_t)) != sizeof(msg_t)) {
-            perror("write");
+            perror("write ACK");
         }
+
+        pthread_mutex_lock(&command_queue->mutex);
+        elem = command_queue->head;
     }
+    pthread_mutex_unlock(&command_queue->mutex);
 }
 
-/**
- * @brief Advance PCBs in the BLOCKED queue and release the ones whose I/O is done.
- *
- * Each tick decrements the remaining block time. When it reaches zero the PCB is
- * sent a DONE message and moved to the COMMAND queue for the next instruction.
- */
 void check_blocked_queue(queue_t *blocked_queue, queue_t *command_queue, uint32_t current_time_ms) {
+    pthread_mutex_lock(&blocked_queue->mutex);
     queue_elem_t *elem = blocked_queue->head;
     while (elem != NULL) {
         pcb_t *pcb = elem->pcb;
 
         if (pcb->last_update_time_ms < current_time_ms) {
-            if (pcb->time_ms > TICKS_MS) {
-                pcb->time_ms -= TICKS_MS;
+            uint32_t delta = current_time_ms - pcb->last_update_time_ms;
+            if (pcb->time_ms > delta) {
+                pcb->time_ms -= delta;
             } else {
                 pcb->time_ms = 0;
             }
+            pcb->last_update_time_ms = current_time_ms;
         }
 
         if (pcb->time_ms == 0) {
+            queue_elem_t *tmp = elem;
+            elem = elem->next;
+            remove_queue_elem(blocked_queue, tmp);
+            free(tmp);
+
+            pthread_mutex_unlock(&blocked_queue->mutex);
+
+            printf("[BLOCK_WORKER] PID=%d finished I/O BLOCK at t=%u ms -> sending DONE & returning to command_queue\n",
+                   pcb->pid, current_time_ms);
+
             msg_t msg = {
                 .pid = pcb->pid,
                 .request = PROCESS_REQUEST_DONE,
                 .time_ms = current_time_ms
             };
             if (write(pcb->sockfd, &msg, sizeof(msg_t)) != sizeof(msg_t)) {
-                perror("write");
+                perror("write DONE (block)");
             }
             pcb->status = TASK_COMMAND;
             pcb->last_update_time_ms = current_time_ms;
             enqueue_pcb(command_queue, pcb);
 
-            remove_queue_elem(blocked_queue, elem);
-            queue_elem_t *tmp = elem;
-            elem = elem->next;
-            free(tmp);
+            pthread_mutex_lock(&blocked_queue->mutex);
+            elem = blocked_queue->head;
         } else {
             elem = elem->next;
         }
     }
+    pthread_mutex_unlock(&blocked_queue->mutex);
 }
