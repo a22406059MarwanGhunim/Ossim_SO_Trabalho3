@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # OSSIM — Simulador de Paginação de Memória
 
 Sistemas Operativos 2026/2027 — Universidade Lusófona.
@@ -259,3 +260,6 @@ Simulador                           Aplicações
 
 A mensagem `RUN` transporta a lista de páginas virtuais acedidas no *burst*
 (ver `FORMATO_CSV.md`).
+=======
+# Ossim_SO_Trabalho3
+>>>>>>> a11399675c796fe4eb4a935e6d629518caebddd0
