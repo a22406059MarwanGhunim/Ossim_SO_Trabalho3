@@ -8,7 +8,7 @@
 #include "msg.h"
 
 static const char *SCHED_NAMES[] = { "FIFO", "RR", "MLFQ", NULL };
-static sched_algo_en sched_algo = SCHED_FIFO;
+static sched_algo_en sched_algo = ALGO_FIFO;
 
 int set_sched_algo(const char *name) {
     for (int i = 0; SCHED_NAMES[i] != NULL; i++) {
@@ -72,7 +72,7 @@ pcb_t *sched_select_task(queue_t *rq, int core_id, volatile sig_atomic_t *keep_r
     }
 
     pcb_t *task = NULL;
-    if (sched_algo == SCHED_MLFQ) {
+    if (sched_algo == ALGO_MLFQ) {
         task = dequeue_highest_priority_unlocked(rq);
     } else {
         // FIFO e RR retiram pela ordem de chegada na ready_queue
@@ -84,7 +84,7 @@ pcb_t *sched_select_task(queue_t *rq, int core_id, volatile sig_atomic_t *keep_r
         uint32_t remaining = (task->time_ms > task->ellapsed_time_ms)
                              ? (task->time_ms - task->ellapsed_time_ms) : 0;
 
-        if (sched_algo == SCHED_MLFQ) {
+        if (sched_algo == ALGO_MLFQ) {
             printf("[CORE %d][SCHED MLFQ] Dispatched PID=%d from Queue Q%d (remaining=%u ms, quantum=%u ms)\n",
                    core_id, task->pid, task->priority, remaining, sched_get_quantum_ms(task));
         } else {
@@ -102,11 +102,11 @@ uint32_t sched_get_quantum_ms(pcb_t *task) {
                          ? (task->time_ms - task->ellapsed_time_ms) : 0;
 
     switch (sched_algo) {
-        case SCHED_FIFO:
+        case ALGO_FIFO:
             return remaining; // Não preemptivo: executa até ao fim
-        case SCHED_RR:
+        case ALGO_RR:
             return (remaining < TIME_SLICE_MS) ? remaining : TIME_SLICE_MS;
-        case SCHED_MLFQ: {
+        case ALGO_MLFQ: {
             uint32_t q = MLFQ_Q2_MS;
             if (task->priority == 0) q = MLFQ_Q0_MS;
             else if (task->priority == 1) q = MLFQ_Q1_MS;
@@ -124,7 +124,7 @@ void sched_handle_post_slice(uint32_t current_time_ms, queue_t *rq, queue_t *cq,
         finish_burst(current_time_ms, cq, task);
     } else {
         // O burst ainda não acabou -> Preempção (RR ou MLFQ)
-        if (sched_algo == SCHED_MLFQ) {
+        if (sched_algo == ALGO_MLFQ) {
             int old_prio = task->priority;
             if (task->priority < 2) {
                 task->priority++;

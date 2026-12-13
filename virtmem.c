@@ -222,8 +222,9 @@ pte_t *page_request(pcb_t *pcb, frame_table_t *frame_table, swap_hash_t *swap, i
 
     if (is_active(pte)) { // Page Hit
         update_eviction_array(&frame_table->eviction_order, pte->pfn, current_time_ms);
-        printf("[CORE %d][VM %s] HIT: PID=%d accessed VPN=%d (%s) -> already in PFN=%d\n",
-               core_id, get_eviction_algo_str(), pcb->pid, vpn, is_write ? "WRITE" : "READ", pte->pfn);
+        printf("[CORE %d][VM %s] HIT: PID=%d VPN=%d (%s) -> already in PFN=%d (free_frames=%d)\n",
+               core_id, get_eviction_algo_str(), pcb->pid, vpn, is_write ? "WRITE" : "READ",
+               pte->pfn, frame_table->free_stack.top + 1);
         return pte;
     }
 
@@ -246,8 +247,9 @@ pte_t *page_request(pcb_t *pcb, frame_table_t *frame_table, swap_hash_t *swap, i
         }
         pte->pfn = next_pfn;
         update_eviction_array(&frame_table->eviction_order, next_pfn, current_time_ms);
-        printf("[CORE %d][VM %s] FAULT (SWAP-IN): PID=%d VPN=%d (%s) loaded into PFN=%d\n",
-               core_id, get_eviction_algo_str(), pcb->pid, vpn, is_write ? "WRITE" : "READ", next_pfn);
+        printf("[CORE %d][VM %s] FAULT (SWAP-IN): PID=%d VPN=%d (%s) -> PFN=%d (free_frames=%d)\n",
+               core_id, get_eviction_algo_str(), pcb->pid, vpn, is_write ? "WRITE" : "READ",
+               next_pfn, frame_table->free_stack.top + 1);
         return pte;
     }
 
@@ -265,7 +267,7 @@ pte_t *page_request(pcb_t *pcb, frame_table_t *frame_table, swap_hash_t *swap, i
     fd->vpn = vpn;
     fd->pte->dirty = 1; // páginas novas nascem "dirty"
     update_eviction_array(&frame_table->eviction_order, next_pfn, current_time_ms);
-    printf("[CORE %d][VM %s] FAULT (ALLOC): PID=%d VPN=%d (%s) allocated to PFN=%d (free_frames=%d)\n",
+    printf("[CORE %d][VM %s] FAULT (ALLOC): PID=%d VPN=%d (%s) -> PFN=%d (free_frames=%d)\n",
            core_id, get_eviction_algo_str(), pcb->pid, vpn, is_write ? "WRITE" : "READ",
            next_pfn, frame_table->free_stack.top + 1);
     return pte;
@@ -298,15 +300,16 @@ int page_eviction(frame_table_t *frame_table, swap_hash_t *swap, int32_t min_pag
             }
         }
 
-        printf("[CORE %d][VM %s] EVICT: Victim PFN=%d (PID=%d, VPN=%u, dirty=%d) -> %s\n",
-               core_id, get_eviction_algo_str(), evict_pfn, victim_pid, victim_vpn,
-               was_dirty, was_dirty ? "SWAP-OUT to disk" : "DISCARDED (clean)");
-
         fd->pte = NULL;
         fd->pid = -1;
         fd->vpn = 0;
 
         push_free_frame(&frame_table->free_stack, evict_pfn);
+
+        printf("[CORE %d][VM %s] EVICT: Victim PFN=%d (PID=%d, VPN=%u, dirty=%d) -> %s (free_frames=%d)\n",
+               core_id, get_eviction_algo_str(), evict_pfn, victim_pid, victim_vpn,
+               was_dirty, was_dirty ? "SWAP-OUT" : "DISCARDED",
+               frame_table->free_stack.top + 1);
     }
     return 0;
 }
@@ -323,7 +326,6 @@ void handle_pages_mt(int core_id, pcb_t *task, frame_table_t *frame_table, swap_
             vpn = -vpn;
         }
 
-        // Só evicta se a página não estiver ativa e as frames livres estiverem abaixo do threshold
         pte_t *check = find_page(&task->page_table, vpn);
         if (!is_active(check)) {
             page_eviction(frame_table, swap, threshold, core_id);
@@ -389,7 +391,7 @@ void free_pages(frame_table_t *frame_table, swap_hash_t *swap, pcb_t *pcb) {
     }
     printf("[VM %s] Process %d terminated: freed %d pframes from RAM, %d vpages from swap\n",
            get_eviction_algo_str(), pcb->pid, mem, sw);
-    printf("[VM %s] Stats: accesses=%d faults=%d swap-in=%d swap-out=%d fault-rate=%.3f\n",
+    printf("[VM %s] Cumulative Stats: accesses=%d faults=%d swap-in=%d swap-out=%d fault-rate=%.3f\n",
            get_eviction_algo_str(), npageacc, npagefaults, nswapin, nswapout,
            npageacc ? (float)npagefaults / (float)npageacc : 0.0f);
     pthread_rwlock_unlock(&vm_rwlock);
@@ -424,6 +426,7 @@ int init_eviction_arr(array_t *array, int num_pframes) {
 int32_t fifo_eviction(array_t *fifo) {
     if (fifo == NULL || fifo->top < 0) return INVALID_PFN;
     int32_t pfn = fifo->ids[0].pfn;
+    printf("   [POLICY FIFO] Selected oldest loaded PFN=%d (index 0)\n", pfn);
     for (int i = 1; i <= fifo->top; ++i) {
         fifo->ids[i - 1] = fifo->ids[i];
     }
@@ -475,6 +478,7 @@ int32_t random_eviction(array_t *arr) {
 
     int index = rand() % (arr->top + 1);
     int32_t pfn = arr->ids[index].pfn;
+    printf("   [POLICY RANDOM] Randomly picked index=%d -> PFN=%d\n", index, pfn);
 
     for (int i = index + 1; i <= arr->top; ++i) {
         arr->ids[i - 1] = arr->ids[i];
@@ -501,6 +505,7 @@ int32_t lru_eviction(array_t *arr) {
     }
 
     int32_t pfn = arr->ids[lru_index].pfn;
+    printf("   [POLICY LRU] Selected PFN=%d with oldest last_accessed=%u ms\n", pfn, min_time);
 
     for (int i = lru_index + 1; i <= arr->top; ++i) {
         arr->ids[i - 1] = arr->ids[i];
@@ -517,6 +522,7 @@ int32_t nru_eviction(array_t *arr) {
     if (arr == NULL || arr->top < 0) return INVALID_PFN;
 
     int nru_index = -1;
+    int did_reset = 0;
 
     for (int i = 0; i <= arr->top; i++) {
         if (arr->ids[i].use_bit == 0) {
@@ -530,9 +536,12 @@ int32_t nru_eviction(array_t *arr) {
             arr->ids[i].use_bit = 0;
         }
         nru_index = 0;
+        did_reset = 1;
     }
 
     int32_t pfn = arr->ids[nru_index].pfn;
+    printf("   [POLICY NRU] Selected PFN=%d (%s)\n",
+           pfn, did_reset ? "all use_bits were 1 -> reset all to 0, picked index 0" : "found use_bit=0");
 
     for (int i = nru_index + 1; i <= arr->top; ++i) {
         arr->ids[i - 1] = arr->ids[i];
@@ -553,10 +562,12 @@ int32_t clock_eviction(array_t *arr) {
     }
 
     int clock_index = -1;
+    int second_chances = 0;
 
     while (clock_index == -1) {
         if (arr->ids[arr->last_index].use_bit == 1) {
             arr->ids[arr->last_index].use_bit = 0;
+            second_chances++;
             arr->last_index = (arr->last_index + 1) % (arr->top + 1);
         } else {
             clock_index = arr->last_index;
@@ -564,6 +575,8 @@ int32_t clock_eviction(array_t *arr) {
     }
 
     int32_t pfn = arr->ids[clock_index].pfn;
+    printf("   [POLICY CLOCK] Hand stopped at index=%d -> PFN=%d (gave %d second chances)\n",
+           clock_index, pfn, second_chances);
 
     for (int i = clock_index + 1; i <= arr->top; ++i) {
         arr->ids[i - 1] = arr->ids[i];

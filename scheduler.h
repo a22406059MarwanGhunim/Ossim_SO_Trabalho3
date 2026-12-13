@@ -13,9 +13,9 @@
 #define MLFQ_Q2_MS 400
 
 typedef enum {
-    SCHED_FIFO = 0,
-    SCHED_RR,
-    SCHED_MLFQ
+    ALGO_FIFO = 0,
+    ALGO_RR,
+    ALGO_MLFQ
 } sched_algo_en;
 
 int set_sched_algo(const char *name);

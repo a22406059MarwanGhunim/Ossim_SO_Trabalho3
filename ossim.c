@@ -90,7 +90,7 @@ void *command_worker(void *arg) {
         uint32_t now = now_ms();
         check_new_commands(ctx->command_queue, ctx->blocked_queue, ctx->ready_queue,
                            ctx->server_fd, now, ctx->frame_table, ctx->swap);
-        usleep(2000); // 2 ms polling interval para não saturar o CPU
+        usleep(2000);
     }
 
     printf("[THREAD][command_worker] Exiting...\n");
@@ -121,16 +121,13 @@ void *core_worker(void *arg) {
     printf("[THREAD][core_worker] CORE %d started (tid=%lu)\n", core_id, (unsigned long)pthread_self());
 
     while (keep_running) {
-        // Espera na condition variable por um processo na ready_queue
         pcb_t *task = sched_select_task(ctx->ready_queue, core_id, &keep_running);
         if (!task) {
             continue;
         }
 
-        // Acesso às páginas virtuais solicitadas pelo burst (protegido por rwlock)
         handle_pages_mt(core_id, task, ctx->frame_table, ctx->swap, ctx->threshold);
 
-        // Simular execução no CORE durante o quantum atribuído
         uint32_t quantum = sched_get_quantum_ms(task);
         uint32_t executed_in_slice = 0;
 
@@ -150,7 +147,6 @@ void *core_worker(void *arg) {
             break;
         }
 
-        // Verificar se o burst acabou ou se sofreu preempção (RR / MLFQ)
         sched_handle_post_slice(now_ms(), ctx->ready_queue, ctx->command_queue, task, core_id);
     }
 
@@ -159,6 +155,8 @@ void *core_worker(void *arg) {
 }
 
 int main(int argc, char *argv[]) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
     int num_cores = 1;
     int num_vpages = 16;
     int num_pframes = 10;
@@ -210,21 +208,18 @@ int main(int argc, char *argv[]) {
         .threshold = min_pages_threshold
     };
 
-    // 1. Lançar thread command_worker
     pthread_t cmd_thread;
     if (pthread_create(&cmd_thread, NULL, command_worker, &ctx) != 0) {
         perror("pthread_create command_worker");
         return EXIT_FAILURE;
     }
 
-    // 2. Lançar thread block_worker
     pthread_t blk_thread;
     if (pthread_create(&blk_thread, NULL, block_worker, &ctx) != 0) {
         perror("pthread_create block_worker");
         return EXIT_FAILURE;
     }
 
-    // 3. Lançar N threads core_worker (uma por CORE)
     pthread_t *core_threads = malloc((size_t)num_cores * sizeof(pthread_t));
     core_worker_arg_t *core_args = malloc((size_t)num_cores * sizeof(core_worker_arg_t));
     for (int i = 0; i < num_cores; i++) {
@@ -236,17 +231,14 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    // Thread principal aguarda sinal de terminação (Ctrl+C)
     while (keep_running) {
-        usleep(100000); // 100 ms
+        usleep(100000);
     }
 
-    // Acordar todas as threads core_worker adormecidas na condition variable
     pthread_mutex_lock(&ready_queue.mutex);
     pthread_cond_broadcast(&ready_queue.cond);
     pthread_mutex_unlock(&ready_queue.mutex);
 
-    // Esperar pela conclusão de todas as threads
     pthread_join(cmd_thread, NULL);
     pthread_join(blk_thread, NULL);
     for (int i = 0; i < num_cores; i++) {

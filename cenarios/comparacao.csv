@@ -1,0 +1,6 @@
+# Cenario comparativo unico (Escalonamento + Paginacao)
+# Executar com ex.: ./build/ossim --cores 2 --sched MLFQ --vm LRU --vpages 16 --pframes 6 --threshold 2
+# tempo_cpu_ms, tempo_bloqueio_ms, nice, [paginas]
+650,40,0,[1,-2,3,4,1,2,5,6]
+150,30,0,[1,2,3,7,-8]
+550,20,0,[9,10,-11,1,2,12,3]
